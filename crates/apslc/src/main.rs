@@ -283,8 +283,20 @@ fn run(cmd: &str, path: &str, flags: &Flags) -> Result<(), String> {
 
         if cmd == "compile" {
             let mut selected = Vec::new();
+            if flags.nominal {
+                selected.push(apsl_artifact::Check::Nominal);
+            }
+            if flags.restricted {
+                selected.push(apsl_artifact::Check::Restricted);
+            }
+            if flags.rooted {
+                selected.push(apsl_artifact::Check::Rooted);
+            }
             if flags.state_check {
                 selected.push(apsl_artifact::Check::State);
+            }
+            if flags.strict {
+                selected.push(apsl_artifact::Check::Strict);
             }
             if flags.string_strict {
                 selected.push(apsl_artifact::Check::StringStrict);

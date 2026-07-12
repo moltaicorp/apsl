@@ -1,5 +1,5 @@
-type Message = String
 type Endpoint = String
+type Message = { content: Endpoint }
 
 relay : Message -> Message
   cx O(1) idem

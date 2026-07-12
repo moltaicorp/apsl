@@ -16,14 +16,22 @@ const CANON_VERSION: &str = "apsl-canon-utf8.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Check {
+    Nominal,
+    Restricted,
+    Rooted,
     State,
+    Strict,
     StringStrict,
 }
 
 impl Check {
     fn name(self) -> &'static str {
         match self {
+            Self::Nominal => "nominal",
+            Self::Restricted => "restricted",
+            Self::Rooted => "rooted",
             Self::State => "state",
+            Self::Strict => "strict",
             Self::StringStrict => "string-strict",
         }
     }
@@ -84,7 +92,10 @@ impl fmt::Display for ArtifactError {
 impl std::error::Error for ArtifactError {}
 
 pub fn check(program: &Program, checks: &[Check]) -> Result<CheckedProgram, Vec<CheckError>> {
-    let selected: BTreeSet<Check> = checks.iter().copied().collect();
+    let mut selected: BTreeSet<Check> = checks.iter().copied().collect();
+    if selected.contains(&Check::Restricted) {
+        selected.insert(Check::Nominal);
+    }
     let mut errors = check_declaration_uniqueness(program);
 
     if let Err(type_errors) = apsl_types::type_check(program) {
@@ -109,6 +120,17 @@ pub fn check(program: &Program, checks: &[Check]) -> Result<CheckedProgram, Vec<
                 .map(CheckError::new),
         );
         errors.extend(check_state_ownership(program));
+    }
+    if selected.contains(&Check::Restricted) {
+        errors.extend(check_nominal(program, true));
+    } else if selected.contains(&Check::Nominal) {
+        errors.extend(check_nominal(program, false));
+    }
+    if selected.contains(&Check::Strict) {
+        errors.extend(check_strict_alias_uniqueness(program));
+    }
+    if selected.contains(&Check::Rooted) {
+        errors.extend(check_rooted(program));
     }
 
     if errors.is_empty() {
@@ -158,6 +180,293 @@ fn check_state_ownership(program: &Program) -> Vec<CheckError> {
         }
     }
     errors
+}
+
+fn check_nominal(program: &Program, restricted: bool) -> Vec<CheckError> {
+    let mut errors = Vec::new();
+    let mut subtype_parents: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut alias_names: HashSet<String> = HashSet::new();
+
+    for declaration in &program.decls {
+        if let Decl::Type(alias) = declaration {
+            alias_names.insert(alias.name.as_str().to_owned());
+            for supertype in &alias.supertypes {
+                subtype_parents
+                    .entry(alias.name.as_str().to_owned())
+                    .or_default()
+                    .insert(supertype.as_str().to_owned());
+            }
+        }
+    }
+
+    let is_subtype_of = |child: &str, parent: &str| -> bool {
+        if child == parent {
+            return true;
+        }
+        let mut visited = HashSet::new();
+        let mut pending = vec![child.to_owned()];
+        while let Some(current) = pending.pop() {
+            if current == parent {
+                return true;
+            }
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            if let Some(parents) = subtype_parents.get(&current) {
+                pending.extend(parents.iter().cloned());
+            }
+        }
+        false
+    };
+
+    let node_signatures: HashMap<String, (Vec<String>, String)> = program
+        .decls
+        .iter()
+        .filter_map(|declaration| match declaration {
+            Decl::Node(node) => Some((
+                node.name.as_str().to_owned(),
+                (
+                    node.sig
+                        .params
+                        .iter()
+                        .map(|parameter| type_to_nominal_name(&parameter.ty))
+                        .collect(),
+                    type_to_nominal_name(&node.sig.ret),
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    for declaration in &program.decls {
+        let Decl::Graph(graph) = declaration else {
+            continue;
+        };
+        for chain in &graph.flow {
+            for edge in chain.windows(2) {
+                for source in &edge[0].nodes {
+                    let source_name = source.as_str();
+                    if matches!(source_name, "in" | "out") {
+                        continue;
+                    }
+                    for target in &edge[1].nodes {
+                        let target_name = target.as_str();
+                        if matches!(target_name, "in" | "out") {
+                            continue;
+                        }
+                        let source_output = node_signatures
+                            .get(source_name)
+                            .map(|(_, output)| output.as_str());
+                        let target_input = node_signatures
+                            .get(target_name)
+                            .and_then(|(inputs, _)| inputs.first())
+                            .map(String::as_str);
+                        let (Some(output), Some(input)) = (source_output, target_input) else {
+                            continue;
+                        };
+                        if !alias_names.contains(output)
+                            || !alias_names.contains(input)
+                            || output == input
+                        {
+                            continue;
+                        }
+                        if restricted {
+                            if !is_subtype_of(output, input) {
+                                errors.push(CheckError::new(format!(
+                                    "restricted: graph `{}` edge {source_name} -> {target_name} widens capability from `{output}` to `{input}`",
+                                    graph.name.as_str()
+                                )));
+                            }
+                        } else {
+                            errors.push(CheckError::new(format!(
+                                "nominal: graph `{}` edge {source_name} -> {target_name} changes `{output}` to `{input}`",
+                                graph.name.as_str()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+fn check_strict_alias_uniqueness(program: &Program) -> Vec<CheckError> {
+    let mut structures: HashMap<String, Vec<String>> = HashMap::new();
+    let base_types = ["Int", "Rat", "Bool", "String", "Float", "Real"];
+    for declaration in &program.decls {
+        if let Decl::Type(alias) = declaration {
+            structures
+                .entry(alias.rhs.canon())
+                .or_default()
+                .push(alias.name.as_str().to_owned());
+        }
+    }
+
+    let mut collisions = structures
+        .into_iter()
+        .filter_map(|(structure, aliases)| {
+            let aliases = aliases
+                .into_iter()
+                .filter(|alias| !base_types.contains(&alias.as_str()))
+                .collect::<Vec<_>>();
+            (aliases.len() > 1).then_some((structure, aliases))
+        })
+        .collect::<Vec<_>>();
+    collisions.sort_by(|left, right| left.0.cmp(&right.0));
+    collisions
+        .into_iter()
+        .map(|(structure, mut aliases)| {
+            aliases.sort();
+            CheckError::new(format!(
+                "strict: aliases {} resolve to the same structure {structure}",
+                aliases.join(", ")
+            ))
+        })
+        .collect()
+}
+
+fn check_rooted(program: &Program) -> Vec<CheckError> {
+    fn contains_bare_world(ty: &Type) -> bool {
+        match ty {
+            Type::Base(name) => name.as_str() == "World",
+            Type::Parameterized(_, arguments) => arguments.iter().any(contains_bare_world),
+            Type::List(inner) | Type::Result(inner) => contains_bare_world(inner),
+            Type::Tuple(types) => types.iter().any(contains_bare_world),
+            Type::Record(fields) => fields.iter().any(|(_, ty)| contains_bare_world(ty)),
+            Type::Var(_) => false,
+        }
+    }
+
+    let mut errors = Vec::new();
+    let mut all_nodes = HashSet::new();
+    let mut undirected: HashMap<String, HashSet<String>> = HashMap::new();
+    for declaration in &program.decls {
+        if let Decl::Node(node) = declaration {
+            let name = node.name.as_str().to_owned();
+            all_nodes.insert(name.clone());
+            undirected.entry(name).or_default();
+            if node
+                .sig
+                .params
+                .iter()
+                .any(|parameter| contains_bare_world(&parameter.ty))
+                || contains_bare_world(&node.sig.ret)
+            {
+                errors.push(CheckError::new(format!(
+                    "rooted: node `{}` threads bare World without World<S>",
+                    node.name.as_str()
+                )));
+            }
+        }
+    }
+
+    for declaration in &program.decls {
+        let Decl::Graph(graph) = declaration else {
+            continue;
+        };
+        for chain in &graph.flow {
+            for edge in chain.windows(2) {
+                for source in &edge[0].nodes {
+                    let source = source.as_str();
+                    if matches!(source, "in" | "out") {
+                        continue;
+                    }
+                    for target in &edge[1].nodes {
+                        let target = target.as_str();
+                        if matches!(target, "in" | "out") {
+                            continue;
+                        }
+                        all_nodes.insert(source.to_owned());
+                        all_nodes.insert(target.to_owned());
+                        undirected
+                            .entry(source.to_owned())
+                            .or_default()
+                            .insert(target.to_owned());
+                        undirected
+                            .entry(target.to_owned())
+                            .or_default()
+                            .insert(source.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut components = Vec::new();
+    for node in &all_nodes {
+        if visited.contains(node) {
+            continue;
+        }
+        let mut component = Vec::new();
+        let mut pending = vec![node.clone()];
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            component.push(current.clone());
+            if let Some(neighbors) = undirected.get(&current) {
+                pending.extend(
+                    neighbors
+                        .iter()
+                        .filter(|item| !visited.contains(*item))
+                        .cloned(),
+                );
+            }
+        }
+        component.sort();
+        components.push(component);
+    }
+    components.sort();
+    if components.len() > 1 {
+        errors.push(CheckError::new(format!(
+            "rooted: {} disconnected components: {}",
+            components.len(),
+            components
+                .iter()
+                .map(|component| component.join(", "))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        )));
+    }
+
+    errors
+}
+
+fn type_to_nominal_name(ty: &Type) -> String {
+    match ty {
+        Type::Base(name) => name.as_str().to_owned(),
+        Type::Parameterized(name, arguments) => format!(
+            "{}<{}>",
+            name.as_str(),
+            arguments
+                .iter()
+                .map(type_to_nominal_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Type::List(inner) => format!("{}[]", type_to_nominal_name(inner)),
+        Type::Tuple(types) => format!(
+            "({})",
+            types
+                .iter()
+                .map(type_to_nominal_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Type::Record(fields) => format!(
+            "{{ {} }}",
+            fields
+                .iter()
+                .map(|(name, ty)| format!("{}: {}", name.as_str(), type_to_nominal_name(ty)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Type::Result(inner) => format!("Result<{}>", type_to_nominal_name(inner)),
+        Type::Var(variable) => format!("?{variable}"),
+    }
 }
 
 pub fn compile(checked: &CheckedProgram) -> Result<CanonicalArtifact, ArtifactError> {

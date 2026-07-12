@@ -62,3 +62,46 @@ fn compile_rejects_unknown_strictness_flags() {
 
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn compile_commits_all_maximum_strictness_checks() {
+    let path = write_spec(include_str!(
+        "../../apsl-artifact/tests/fixtures/compiled-graph-types-v1.apsl"
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_apslc"))
+        .args([
+            "compile",
+            path.to_str().unwrap(),
+            "--state",
+            "--nominal",
+            "--restricted",
+            "--strict",
+            "--string-strict",
+            "--rooted",
+            "--no-resolve",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).expect("canonical artifact JSON");
+    assert_eq!(document["schema"], "apsl.compiled-graph-types.v1");
+    assert_eq!(
+        document["checks"],
+        serde_json::json!([
+            "nominal",
+            "restricted",
+            "rooted",
+            "state",
+            "strict",
+            "string-strict",
+            "types"
+        ])
+    );
+
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

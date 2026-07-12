@@ -9,8 +9,18 @@ const EXPECTED_SHA256: &str = include_str!("fixtures/compiled-graph-types-v1.sha
 #[test]
 fn emits_the_cross_repository_golden_artifact() {
     let program = parse_str(SOURCE).expect("fixture parses");
-    let checked = check(&program, &[Check::State, Check::StringStrict])
-        .expect("fixture passes selected composable checks");
+    let checked = check(
+        &program,
+        &[
+            Check::Nominal,
+            Check::Restricted,
+            Check::Rooted,
+            Check::State,
+            Check::Strict,
+            Check::StringStrict,
+        ],
+    )
+    .expect("fixture passes maximum strictness checks");
     let artifact = compile(&checked).expect("checked fixture compiles");
     let document: Value = serde_json::from_str(artifact.canonical_utf8()).expect("canonical JSON");
 
@@ -19,7 +29,15 @@ fn emits_the_cross_repository_golden_artifact() {
     assert_eq!(document["schema"], "apsl.compiled-graph-types.v1");
     assert_eq!(
         document["checks"],
-        serde_json::json!(["state", "string-strict", "types"])
+        serde_json::json!([
+            "nominal",
+            "restricted",
+            "rooted",
+            "state",
+            "strict",
+            "string-strict",
+            "types"
+        ])
     );
     assert_eq!(document["contracts"][0]["placement"], "fungible");
     assert_eq!(document["contracts"][1]["placement"], "fungible");

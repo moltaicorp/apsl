@@ -1,7 +1,7 @@
 use apsl_core::ast::{
-    AuditReq, AuthLevel, BinOp, CxExpr, CxSpec, Decl, Duration, Expr,
-    FlowStep, Graph, Ident, Lit, Node, Param, Program, Quant, RuntimeClass, ScopeConstraint, Sla,
-    Span, StateDecl, Type as AstType, TypeAlias, TypeSig, UnOp, Via,
+    AuditReq, AuthLevel, BinOp, CxExpr, CxSpec, Decl, Duration, Expr, FlowStep, Graph, Ident, Lit,
+    Node, Param, Program, Quant, RuntimeClass, ScopeConstraint, Sla, Span, StateDecl,
+    Type as AstType, TypeAlias, TypeSig, UnOp, Via,
 };
 
 use crate::lex::{Tok, TokKind};
